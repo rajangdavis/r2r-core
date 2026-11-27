@@ -1,0 +1,83 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+require "optparse"
+require "r2r_core"
+
+# r2r build FILE [-o DIR] [--release] [--emit-only]   build a single-dialect DSL file with its dialect's own build, or a
+# `compose` file (the kernel's own root keyword) as one crate of several parts
+# r2r lsp                                       stdio language server for every DSL file: `compose` files are checked here, the others go to their dialect's own server
+# A dialect's build callable reports its own compile errors on stderr and returns false; the kernel only reports its own.
+
+out = nil
+release = false
+emit_only = false
+local_path = nil
+parser = OptionParser.new do |o|
+  o.banner = "usage: r2r build FILE [-o DIR] [--release] [--emit-only]\n" \
+             "       r2r lsp                   (language server for DSL files, on stdin/stdout; R2R_LSP_LOG=FILE logs)\n" \
+             "       r2r dialects [DIR]        (list DSLs needed by .rbst files in DIR and whether each is loaded)\n" \
+             "       r2r install DSL [--path DIR] (install a dialect into R2R_DIALECT_HOME)"
+  o.on("-o", "--out DIR", "crate directory (the dialect's default, build/NAME; a composition's build/COMPOSE-NAME)") { |v| out = v }
+  o.on("--release", "pass --release to cargo") { release = true }
+  o.on("--emit-only", "write the crate and stop before cargo") { emit_only = true }
+  o.on("--path DIR", "install: load dialect from a local checkout") { |v| local_path = v }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  warn "r2r: #{e.message}\n#{parser}"
+  exit 2
+end
+command = ARGV.shift
+if command == "lsp" && ARGV.empty?
+  R2rCore::Dialects.load_all
+  R2rCore::Lsp::Forwarder.new($stdin, $stdout).run
+  exit 0
+end
+if command == "dialects" && ARGV.size <= 1
+  dir = File.expand_path(ARGV.shift || ".")
+  R2rCore::Dialects.load_all(search_dir: File.dirname(dir))
+  found = R2rCore::Dialects::Catalog.scan_project(dir)
+  if found.empty?
+    puts "no .rbst DSL files found in #{dir}"
+  else
+    found.each do |entry, info|
+      state = info[:loaded] ? (info[:has_lsp] ? "loaded (lsp)" : "loaded") : "missing (run: r2r install #{entry.gem})"
+      puts "#{entry.gem}	#{entry.domain}	#{state}	#{info[:files].size} file(s)"
+    end
+  end
+  exit(found.values.all? { |info| info[:loaded] } ? 0 : 1)
+end
+if command == "install" && ARGV.size == 1
+  name = ARGV.shift
+  begin
+    res = R2rCore::Dialects::Catalog.install(name, path: local_path)
+    puts "installed #{res[:gem]} (loaded: #{res[:loaded]})"
+    exit 0
+  rescue R2rCore::Dialects::Error => e
+    warn "r2r: #{e.message}"
+    exit 1
+  end
+end
+unless command == "build" && (file = ARGV.shift) && ARGV.empty?
+  warn parser.to_s
+  exit 2
+end
+
+begin
+  R2rCore::Dialects.load_all
+  if R2rCore::Compose.file?(file)
+    exit 1 unless R2rCore::Compose.build(file, out: out, emit_only: emit_only, release: release)
+  else
+    dialect = R2rCore::Dialects.for_file(file)
+    exit 1 unless dialect.build.call(file, out: out, emit_only: emit_only, release: release)
+  end
+rescue R2rCore::Compose::Error => e
+  warn e.message
+  exit 1
+rescue R2rCore::Dialects::Error, SystemCallError => e
+  warn "r2r: #{e.message}"
+  exit 1
+end

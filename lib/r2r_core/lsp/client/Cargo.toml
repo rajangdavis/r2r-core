@@ -1,0 +1,10 @@
+# The client of an app's language servers (src/lib.rs). R2rCore::Lsp::Client (../client.rb) hands these files to a
+# dialect, which writes them into the workspace it generates as a member; nothing builds the crate in this folder.
+[package]
+name = "r2r-lsp-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
