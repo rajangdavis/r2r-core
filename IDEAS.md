@@ -58,5 +58,6 @@ Owner 2026-11-17: "a shared time mechanism would be insanely valuable especially
 where the server and front end need shared data types". A kernel-owned time type, one of the shared wire
 shapes (the "wire = shared types" idea, 2026-11-16: kernel-owned shapes checked against each dialect's own
 args), so a server `:time` field and a gpui or web front end agree on encoding and methods (`iso8601`,
-`to_ms`, comparison). Possibly backed by jiff (a new dependency: ask first). Today `:time` stays in axum
-(K7 decision, 2026-11-17), with its three emitted helpers in axum_dsl/lib/axum_dsl/emit.rb.
+`to_ms`, comparison). A shared vetted `jiff` binding (`lib/r2r_core/bindings/jiff*.rb`, `VETTED_BINDING_CRATES = { "jiff" => "0.2" }`,
+and the `jiff_dsl` dialect) now ships for cross-dialect time values; promoting a built-in `:time` scalar into the
+kernel wire format remains open (today `:time` stays in `axum_dsl`, with its emitted helpers in `axum_dsl/lib/axum_dsl/emit.rb`).

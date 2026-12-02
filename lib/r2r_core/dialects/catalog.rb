@@ -16,7 +16,8 @@ module R2rCore
         Entry.new(gem: "clap_dsl", domain: :cli, roots: %i[cli], dir: "clap_dsl"),
         Entry.new(gem: "gpui_dsl", domain: :ui, roots: %i[ui], dir: "gpui_dsl"),
         Entry.new(gem: "axum_dsl", domain: :web, roots: %i[application server model controller routes concern application_controller], dir: "axum_dsl"),
-        Entry.new(gem: "ratatui_dsl", domain: :tui, roots: %i[tui], dir: "ratatui_dsl")
+        Entry.new(gem: "ratatui_dsl", domain: :tui, roots: %i[tui], dir: "ratatui_dsl"),
+        Entry.new(gem: "jiff_dsl", domain: :temporal, roots: %i[temporal], dir: "jiff_dsl")
       ].freeze
 
       SKIP_DIRS = %w[.git .hg .svn target build node_modules vendor tmp].freeze

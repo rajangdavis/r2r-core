@@ -272,4 +272,595 @@ class TestLspForwarder < Minitest::Test
     send_f&.call(method: "exit")
     th&.join(5) || th&.kill
   end
+
+  # -- K14 external multi-language LSP routing tests ---------------------------------------------------
+
+  FAKE_EXT = File.expand_path("fixtures/fake_ext_lsp_child.rb", __dir__)
+
+  def with_external_forwarder(config:, reaper_interval: 15, init_params: {})
+    from_c, to_f = IO.pipe
+    from_f, to_c = IO.pipe
+    th = Thread.new { R2rCore::Lsp::Forwarder.new(from_c, to_c, external_config: config, reaper_interval: reaper_interval).run }
+    send_f = lambda do |h|
+      b = JSON.generate({ jsonrpc: "2.0" }.merge(h))
+      to_f.write("Content-Length: #{b.bytesize}\r\n\r\n#{b}")
+      to_f.flush
+    end
+    buf = []
+    await_f = lambda do |&blk|
+      Timeout.timeout(10) do
+        loop do
+          if (i = buf.index(&blk))
+            return buf.delete_at(i)
+          end
+
+          raw = R2rCore::Lsp::Framing.read(from_f) or raise "forwarder closed"
+          buf << JSON.parse(raw)
+        end
+      end
+    end
+
+    send_f.call(id: 1, method: "initialize", params: init_params)
+    await_f.call { |m| m["id"] == 1 }
+    yield send_f, await_f
+  ensure
+    begin
+      send_f&.call(method: "exit")
+    rescue IOError, SystemCallError
+      nil
+    end
+    to_f&.close unless to_f&.closed?
+    th&.join(5) || th&.kill
+    [from_c, from_f, to_c].each { |io| io.close if io && !io.closed? }
+  end
+
+  def wait_for_log_line(log_file, pattern, timeout: 5)
+    Timeout.timeout(timeout) do
+      loop do
+        if File.file?(log_file)
+          content = File.read(log_file)
+          return content if content.match?(pattern)
+        end
+        sleep 0.02
+      end
+    end
+  end
+
+  def test_external_routing_for_ruby_rust_markdown_and_cargo_guard
+    log_rs = File.join(@dir, "rust.log")
+    log_rb = File.join(@dir, "ruby.log")
+    log_md = File.join(@dir, "md.log")
+
+    crate = File.join(@dir, "my_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"my_crate\"\n")
+    rs_path = File.join(crate, "src", "main.rs")
+    File.write(rs_path, "fn main() {}\n")
+
+    bare_dir = File.join(@dir, "bare_rs")
+    FileUtils.mkdir_p(bare_dir)
+    bare_rs = File.join(bare_dir, "orphan.rs")
+    File.write(bare_rs, "fn orphan() {}\n")
+
+    gem_dir = File.join(@dir, "my_gem")
+    FileUtils.mkdir_p(File.join(gem_dir, "lib"))
+    File.write(File.join(gem_dir, "Gemfile"), "source 'https://rubygems.org'\n")
+    rb_path = File.join(gem_dir, "lib", "app.rb")
+    File.write(rb_path, "class App; end\n")
+
+    md_path = File.join(@dir, "README.md")
+    File.write(md_path, "# Hello\n")
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --log-file=#{log_rs}",
+      "R2R_LSP_RUBY" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby --log-file=#{log_rb}",
+      "R2R_LSP_MARKDOWN" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=markdown --log-file=#{log_md}"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      # 1. Rust file inside Cargo crate routes with crate rootUri
+      rs_uri = "file://#{rs_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rs_uri, languageId: "rust", version: 1, text: "fn main() {}\n" } })
+      rs_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rs_uri }
+      assert_includes rs_diag.dig("params", "diagnostics", 0, "message"), "root=file://#{crate}"
+      assert_match(/init:file:\/\/#{Regexp.escape(crate)}:/, wait_for_log_line(log_rs, /init:/))
+
+      # 2. Rust file WITHOUT Cargo.toml MUST NOT spawn a child
+      bare_uri = "file://#{bare_rs}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: bare_uri, languageId: "rust", version: 1, text: "fn orphan() {}\n" } })
+      bare_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == bare_uri }
+      assert_empty bare_diag.dig("params", "diagnostics")
+      send_f.call(id: 20, method: "textDocument/hover", params: { textDocument: { uri: bare_uri }, position: { line: 0, character: 0 } })
+      assert_nil await_f.call { |m| m["id"] == 20 }["result"]
+      refute_includes File.read(log_rs), bare_dir
+
+      # 3. Ruby file routes with Gemfile rootUri
+      rb_uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rb_uri, languageId: "ruby", version: 1, text: "class App; end\n" } })
+      rb_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rb_uri }
+      assert_includes rb_diag.dig("params", "diagnostics", 0, "message"), "root=file://#{gem_dir}"
+
+      # 4. Markdown file routes with workspace rootUri
+      md_uri = "file://#{md_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: md_uri, languageId: "markdown", version: 1, text: "# Hello\n" } })
+      md_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == md_uri }
+      assert_includes md_diag.dig("params", "diagnostics", 0, "message"), "root=file://#{@dir}"
+    end
+  end
+
+  def test_external_concurrency_cap_and_lru_eviction
+    log_rs = File.join(@dir, "lru.log")
+    crate_a = File.join(@dir, "crate_a")
+    crate_b = File.join(@dir, "crate_b")
+    [crate_a, crate_b].each do |c|
+      FileUtils.mkdir_p(File.join(c, "src"))
+      File.write(File.join(c, "Cargo.toml"), "[package]\nname = \"#{File.basename(c)}\"\n")
+      File.write(File.join(c, "src", "lib.rs"), "pub fn f() {}\n")
+    end
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --log-file=#{log_rs}",
+      "R2R_LSP_MAX_RUST" => "1"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri_a = "file://#{File.join(crate_a, 'src', 'lib.rs')}"
+      uri_b = "file://#{File.join(crate_b, 'src', 'lib.rs')}"
+
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri_a, languageId: "rust", version: 1, text: "pub fn a() {}\n" } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri_a }
+
+      # Opening crate B with max_rust=1 must evict crate A cleanly (shutdown + exit + empty diagnostics)
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri_b, languageId: "rust", version: 1, text: "pub fn b() {}\n" } })
+      cleared_a = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri_a && m.dig("params", "diagnostics").empty? }
+      assert_empty cleared_a.dig("params", "diagnostics")
+
+      diag_b = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri_b }
+      assert_includes diag_b.dig("params", "diagnostics", 0, "message"), "root=file://#{crate_b}"
+
+      log_text = wait_for_log_line(log_rs, /exit:file:\/\/#{Regexp.escape(crate_a)}/)
+      assert_includes log_text, "shutdown:file://#{crate_a}"
+      assert_includes log_text, "exit:file://#{crate_a}"
+    end
+  end
+
+  def test_external_idle_reaper_stops_idle_child
+    log_rb = File.join(@dir, "idle.log")
+    rb_path = File.join(@dir, "idle.rb")
+    File.write(rb_path, "puts 1\n")
+
+    env = {
+      "R2R_LSP_RUBY" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby --log-file=#{log_rb}",
+      "R2R_LSP_IDLE_SECS" => "0.5"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, reaper_interval: 0.05, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "ruby", version: 1, text: "puts 1\n" } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri && !m.dig("params", "diagnostics").empty? }
+
+      # Wait for reaper to evict the idle child and clear diagnostics
+      cleared = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri && m.dig("params", "diagnostics").empty? }
+      assert_empty cleared.dig("params", "diagnostics")
+      log_text = wait_for_log_line(log_rb, /exit:/)
+      assert_includes log_text, "shutdown:"
+    end
+  end
+
+  def test_external_pull_diagnostics_and_did_save
+    crate = File.join(@dir, "pull_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"pull\"\n")
+    rs_path = File.join(crate, "src", "main.rs")
+    File.write(rs_path, "fn main() {}\n")
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --pull-diag"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rs_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "rust", version: 1, text: "fn main() {}\n" } })
+      d1 = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_equal ["pull diag v1 saves=0"], d1.dig("params", "diagnostics").map { |d| d["message"] }
+
+      send_f.call(method: "textDocument/didChange", params: { textDocument: { uri: uri, version: 2 }, contentChanges: [{ text: "fn main() { let x = 1; }\n" }] })
+      d2 = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_equal ["pull diag v2 saves=0"], d2.dig("params", "diagnostics").map { |d| d["message"] }
+
+      send_f.call(method: "textDocument/didSave", params: { textDocument: { uri: uri } })
+      log_msg = await_f.call { |m| m["method"] == "window/logMessage" }
+      assert_includes log_msg.dig("params", "message"), "ext saved #{uri} #1"
+      d3 = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_equal ["pull diag v2 saves=1"], d3.dig("params", "diagnostics").map { |d| d["message"] }
+    end
+  end
+
+  def test_external_semantic_tokens_and_markdown_fallbacks
+    crate = File.join(@dir, "tok_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"tok\"\n")
+    rs_path = File.join(crate, "src", "main.rs")
+    rb_path = File.join(@dir, "script.rb")
+    md_path = File.join(@dir, "DOC.md")
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --semantic-tokens",
+      "R2R_LSP_RUBY" => "off",
+      "R2R_LSP_MARKDOWN" => "off"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env, path_probe: ->(_) { false })
+    kinds = R2rCore::Lsp::Tokens::TYPES
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      # 1. Ruby gets immediate Prism semantic tokens even when external ruby-lsp is off
+      rb_uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rb_uri, languageId: "ruby", version: 1, text: "def hi # ok\nend\n" } })
+      send_f.call(id: 30, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: rb_uri } })
+      rb_toks = await_f.call { |m| m["id"] == 30 }.dig("result", "data")
+      assert_equal R2rCore::Lsp::Tokens.data("def hi # ok\nend\n"), rb_toks
+
+      # 2. Rust remaps child legend into Tokens::TYPES, skipping unmappedCustom while preserving deltas
+      rs_uri = "file://#{rs_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rs_uri, languageId: "rust", version: 1, text: "pub struct Foo;\n" } })
+      send_f.call(id: 31, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: rs_uri } })
+      rs_toks = await_f.call { |m| m["id"] == 31 }.dig("result", "data")
+      expected_rs = [
+        0, 0, 3, kinds.index("keyword"), 0,
+        0, 10, 4, kinds.index("type"), 0,
+        1, 6, 3, kinds.index("variable"), 0,
+        0, 5, 4, kinds.index("function"), 0
+      ]
+      assert_equal expected_rs, rs_toks
+
+      # 3. Markdown falls back to built-in tokens & heading symbols when no external Markdown child exists
+      md_uri = "file://#{md_path}"
+      md_text = "# Top\n## Child\nUse `foo`\n"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: md_uri, languageId: "markdown", version: 1, text: md_text } })
+      send_f.call(id: 32, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: md_uri } })
+      md_toks = await_f.call { |m| m["id"] == 32 }.dig("result", "data")
+      assert_equal R2rCore::Lsp::External.markdown_tokens(md_text), md_toks
+
+      send_f.call(id: 33, method: "textDocument/documentSymbol", params: { textDocument: { uri: md_uri } })
+      md_syms = await_f.call { |m| m["id"] == 33 }["result"]
+      assert_equal %w[Top Child], md_syms.map { |s| s["name"] }
+      assert_equal ["", "Top"], md_syms.map { |s| s["containerName"] }
+    end
+  end
+
+  def test_external_handshake_requests_answered_without_hanging
+    crate = File.join(@dir, "hs_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"hs\"\n")
+    rs_path = File.join(crate, "src", "main.rs")
+    log_hs = File.join(@dir, "hs.log")
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --handshake-requests --log-file=#{log_hs}"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rs_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "rust", version: 1, text: "fn main() {}\n" } })
+      send_f.call(id: 40, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 0, character: 0 } })
+      hover = await_f.call { |m| m["id"] == 40 }
+      assert_includes hover.dig("result", "contents", "value"), "handshake=true"
+      assert_includes wait_for_log_line(log_hs, /handshake:ok:3/), "handshake:ok:3"
+    end
+  end
+
+  def test_external_did_change_configuration_disables_and_reconfigures_live
+    log_1 = File.join(@dir, "cfg1.log")
+    log_2 = File.join(@dir, "cfg2.log")
+    rb_path = File.join(@dir, "cfg.rb")
+    File.write(rb_path, "puts 1\n")
+
+    cmd1 = "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby-v1 --log-file=#{log_1}"
+    cmd2 = "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby-v2 --log-file=#{log_2}"
+    cfg = R2rCore::Lsp::External::Config.new(env: { "R2R_LSP_RUBY" => cmd1 })
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "ruby", version: 1, text: "puts 1\n" } })
+      d1 = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_includes d1.dig("params", "diagnostics", 0, "message"), "ruby-v1"
+
+      # Disable Ruby live via workspace/didChangeConfiguration
+      send_f.call(method: "workspace/didChangeConfiguration", params: {
+        settings: { languages: { ruby: { enabled: false } } }
+      })
+      cleared = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri && m.dig("params", "diagnostics").empty? }
+      assert_empty cleared.dig("params", "diagnostics")
+      assert_includes wait_for_log_line(log_1, /exit:/), "shutdown:"
+
+      # Reconfigure & re-enable Ruby with cmd2 live
+      send_f.call(method: "workspace/didChangeConfiguration", params: {
+        settings: { languages: { ruby: { enabled: true, command: cmd2 } } }
+      })
+      d2 = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri && !m.dig("params", "diagnostics").empty? }
+      assert_includes d2.dig("params", "diagnostics", 0, "message"), "ruby-v2"
+      assert_includes wait_for_log_line(log_2, /init:/), "init:"
+    end
+  end
+
+  def test_external_global_cap_evicts_lru_across_languages
+    log_rs = File.join(@dir, "g_rs.log")
+    log_rb = File.join(@dir, "g_rb.log")
+    log_md = File.join(@dir, "g_md.log")
+
+    crate = File.join(@dir, "g_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"g\"\n")
+    rs_path = File.join(crate, "src", "main.rs")
+    rb_path = File.join(@dir, "g.rb")
+    md_path = File.join(@dir, "g.md")
+    [rs_path, rb_path, md_path].each { |p| File.write(p, "x\n") }
+
+    env = {
+      "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --log-file=#{log_rs}",
+      "R2R_LSP_RUBY" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby --log-file=#{log_rb}",
+      "R2R_LSP_MARKDOWN" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=markdown --log-file=#{log_md}",
+      "R2R_LSP_MAX_EXTERNAL" => "2"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      rb_uri = "file://#{rb_path}"
+      rs_uri = "file://#{rs_path}"
+      md_uri = "file://#{md_path}"
+
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rb_uri, languageId: "ruby", version: 1, text: "x = 1\n" } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rb_uri }
+
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rs_uri, languageId: "rust", version: 1, text: "fn main() {}\n" } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rs_uri }
+
+      # Touch Ruby so Rust becomes the overall LRU external child
+      send_f.call(id: 50, method: "textDocument/hover", params: { textDocument: { uri: rb_uri }, position: { line: 0, character: 0 } })
+      await_f.call { |m| m["id"] == 50 }
+
+      # Opening Markdown hits max_external=2 -> evicts Rust (LRU), keeping Ruby alive
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: md_uri, languageId: "markdown", version: 1, text: "# Hi\n" } })
+      cleared_rs = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rs_uri && m.dig("params", "diagnostics").empty? }
+      assert_empty cleared_rs.dig("params", "diagnostics")
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == md_uri }
+
+      assert_includes wait_for_log_line(log_rs, /exit:/), "shutdown:"
+      refute_includes File.read(log_rb), "exit:"
+    end
+  end
+
+  def test_external_enoent_circuit_breaker_and_markdown_child_capability_fallback
+    rb_path = File.join(@dir, "missing_bin.rb")
+    md_path = File.join(@dir, "fallback.md")
+    File.write(rb_path, "puts 1\n")
+    File.write(md_path, "# Section\n## Detail\n")
+
+    env = {
+      "R2R_LSP_RUBY" => "/nonexistent/no-such-ruby-lsp-binary",
+      "R2R_LSP_MARKDOWN" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=markdown --no-doc-symbol"
+    }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      # Missing binary publishes empty diagnostics and caches failure without crashing
+      rb_uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: rb_uri, languageId: "ruby", version: 1, text: "puts 1\n" } })
+      empty_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == rb_uri }
+      assert_empty empty_diag.dig("params", "diagnostics")
+      send_f.call(id: 60, method: "textDocument/hover", params: { textDocument: { uri: rb_uri }, position: { line: 0, character: 0 } })
+      assert_nil await_f.call { |m| m["id"] == 60 }["result"]
+
+      # External Markdown child without documentSymbolProvider or semanticTokensProvider falls back to built-in helpers
+      md_uri = "file://#{md_path}"
+      md_text = "# Section\n## Detail\n"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: md_uri, languageId: "markdown", version: 1, text: md_text } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == md_uri }
+
+      send_f.call(id: 61, method: "textDocument/documentSymbol", params: { textDocument: { uri: md_uri } })
+      syms = await_f.call { |m| m["id"] == 61 }["result"]
+      assert_equal %w[Section Detail], syms.map { |s| s["name"] }
+
+      send_f.call(id: 62, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: md_uri } })
+      toks = await_f.call { |m| m["id"] == 62 }.dig("result", "data")
+      assert_equal R2rCore::Lsp::External.markdown_tokens(md_text), toks
+    end
+  end
+
+  def test_external_crash_backoff_and_did_change_configuration_reset
+    log_crash = File.join(@dir, "crash.log")
+    rb_path = File.join(@dir, "crash.rb")
+    File.write(rb_path, "puts 1\n")
+
+    cmd = "#{RbConfig.ruby} #{FAKE_EXT} --lang=ruby --crash-immediately --log-file=#{log_crash}"
+    cfg = R2rCore::Lsp::External::Config.new(env: { "R2R_LSP_RUBY" => cmd })
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "ruby", version: 1, text: "puts 1\n" } })
+      empty_diag = await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_empty empty_diag.dig("params", "diagnostics")
+      assert_equal 1, wait_for_log_line(log_crash, /crash:\d+/).lines.count { |l| l.start_with?("crash:") }
+
+      # While in crash backoff, immediate requests return nil without respawning the crashing child.
+      send_f.call(id: 70, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 0, character: 0 } })
+      assert_nil await_f.call { |m| m["id"] == 70 }["result"]
+      assert_equal 1, File.readlines(log_crash).count { |l| l.start_with?("crash:") }
+
+      # workspace/didChangeConfiguration touching :ruby clears the failure/backoff state immediately.
+      send_f.call(method: "workspace/didChangeConfiguration", params: {
+        settings: { languages: { ruby: { enabled: true } } }
+      })
+      send_f.call(id: 71, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 0, character: 0 } })
+      assert_nil await_f.call { |m| m["id"] == 71 }["result"]
+      log_text = wait_for_log_line(log_crash, /\A(?:crash:\d+\n){2}\z/)
+      assert_equal 2, log_text.lines.count { |l| l.start_with?("crash:") }
+    end
+  end
+
+  def test_external_did_close_is_forwarded_to_child
+    log_close = File.join(@dir, "close.log")
+    probe_script = File.join(@dir, "close_probe.rb")
+    File.write(probe_script, <<~'RUBY')
+      require "json"
+      $stdout.binmode
+      log_path = ARGV[0]
+      def log_line(path, line) = File.open(path, "a") { |f| f.puts(line) }
+      def send_msg(hash)
+        body = JSON.generate(hash)
+        $stdout.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+        $stdout.flush
+      end
+      loop do
+        len = nil
+        loop do
+          line = $stdin.gets("\n") or exit 0
+          line = line.chomp
+          break if line.empty? && len
+          len = Regexp.last_match(1).to_i if line =~ /\AContent-Length:\s*(\d+)/i
+        end
+        msg = JSON.parse($stdin.read(len))
+        case msg["method"]
+        when "initialize"
+          send_msg(jsonrpc: "2.0", id: msg["id"], result: { capabilities: { textDocumentSync: { openClose: true, change: 1 } } })
+        when "textDocument/didOpen"
+          uri = msg.dig("params", "textDocument", "uri")
+          log_line(log_path, "open:#{uri}")
+          send_msg(jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: uri, diagnostics: [] })
+        when "textDocument/didClose"
+          uri = msg.dig("params", "textDocument", "uri")
+          log_line(log_path, "close:#{uri}")
+        when "shutdown"
+          send_msg(jsonrpc: "2.0", id: msg["id"], result: nil)
+        when "exit"
+          exit 0
+        end
+      end
+    RUBY
+
+    rb_path = File.join(@dir, "closing.rb")
+    File.write(rb_path, "puts 1\n")
+    cfg = R2rCore::Lsp::External::Config.new(env: { "R2R_LSP_RUBY" => "#{RbConfig.ruby} #{probe_script} #{log_close}" })
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rb_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "ruby", version: 1, text: "puts 1\n" } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+      assert_includes wait_for_log_line(log_close, /open:#{Regexp.escape(uri)}/), "open:#{uri}"
+
+      send_f.call(method: "textDocument/didClose", params: { textDocument: { uri: uri } })
+      assert_includes wait_for_log_line(log_close, /close:#{Regexp.escape(uri)}/), "close:#{uri}"
+    end
+  end
+
+  def test_rust_semantic_tokens_fallback_without_cargo_toml_and_no_spawn
+    log_rs = File.join(@dir, "no_spawn_rust.log")
+    bare_dir = File.join(@dir, "orphan_rs")
+    FileUtils.mkdir_p(bare_dir)
+    rs_path = File.join(bare_dir, "buffers.rs")
+    src = "pub fn count(n: usize) -> usize { n + 1 }\n"
+    File.write(rs_path, src)
+
+    env = { "R2R_LSP_RUST" => "#{RbConfig.ruby} #{FAKE_EXT} --lang=rust --semantic-tokens --log-file=#{log_rs}" }
+    cfg = R2rCore::Lsp::External::Config.new(env: env)
+
+    with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      uri = "file://#{rs_path}"
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "rust", version: 1, text: src } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+
+      send_f.call(id: 80, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: uri } })
+      toks = await_f.call { |m| m["id"] == 80 }.dig("result", "data")
+      refute_empty toks
+      assert_equal R2rCore::Lsp::External.rust_tokens(src), toks
+      refute File.exist?(log_rs), "rust-analyzer must NOT spawn without an enclosing Cargo.toml"
+    end
+  end
+
+  def test_rust_semantic_tokens_fallback_on_empty_error_missing_legend_and_enoent
+    probe_script = File.join(@dir, "rust_tok_probe.rb")
+    File.write(probe_script, <<~'RUBY')
+      require "json"
+      $stdout.binmode
+      mode = ARGV[0]
+      def send_msg(hash)
+        body = JSON.generate(hash)
+        $stdout.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+        $stdout.flush
+      end
+      loop do
+        len = nil
+        loop do
+          line = $stdin.gets("\n") or exit 0
+          line = line.chomp
+          break if line.empty? && len
+          len = Regexp.last_match(1).to_i if line =~ /\AContent-Length:\s*(\d+)/i
+        end
+        msg = JSON.parse($stdin.read(len))
+        case msg["method"]
+        when "initialize"
+          caps = { textDocumentSync: { openClose: true, change: 1 } }
+          if mode != "no-legend"
+            caps[:semanticTokensProvider] = {
+              legend: { tokenTypes: %w[keyword struct function], tokenModifiers: [] },
+              full: true
+            }
+          end
+          send_msg(jsonrpc: "2.0", id: msg["id"], result: { capabilities: caps })
+        when "textDocument/didOpen"
+          uri = msg.dig("params", "textDocument", "uri")
+          send_msg(jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: uri, diagnostics: [] })
+        when "textDocument/semanticTokens/full"
+          if mode == "error"
+            send_msg(jsonrpc: "2.0", id: msg["id"], error: { code: -32603, message: "cargo metadata failed" })
+          else
+            send_msg(jsonrpc: "2.0", id: msg["id"], result: { data: [] })
+          end
+        when "shutdown"
+          send_msg(jsonrpc: "2.0", id: msg["id"], result: nil)
+        when "exit"
+          exit 0
+        end
+      end
+    RUBY
+
+    crate = File.join(@dir, "fallback_crate")
+    FileUtils.mkdir_p(File.join(crate, "src"))
+    File.write(File.join(crate, "Cargo.toml"), "[package]\nname = \"fb\"\n")
+    rs_path = File.join(crate, "src", "lib.rs")
+    src = "pub fn greet() { println!(\"hi\"); }\n"
+    File.write(rs_path, src)
+    uri = "file://#{rs_path}"
+    expected = R2rCore::Lsp::External.rust_tokens(src)
+    refute_empty expected
+
+    %w[empty error no-legend].each_with_index do |mode, idx|
+      cfg = R2rCore::Lsp::External::Config.new(env: { "R2R_LSP_RUST" => "#{RbConfig.ruby} #{probe_script} #{mode}" })
+      with_external_forwarder(config: cfg, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+        send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "rust", version: 1, text: src } })
+        await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+
+        req_id = 90 + idx
+        send_f.call(id: req_id, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: uri } })
+        toks = await_f.call { |m| m["id"] == req_id }.dig("result", "data")
+        assert_equal expected, toks, "mode=#{mode} should fall back to External.rust_tokens"
+      end
+    end
+
+    # Unavailable rust-analyzer binary (ENOENT) inside a Cargo crate also falls back cleanly
+    cfg_enoent = R2rCore::Lsp::External::Config.new(env: { "R2R_LSP_RUST" => "/nonexistent/no-such-rust-analyzer" })
+    with_external_forwarder(config: cfg_enoent, init_params: { rootUri: "file://#{@dir}" }) do |send_f, await_f|
+      send_f.call(method: "textDocument/didOpen", params: { textDocument: { uri: uri, languageId: "rust", version: 1, text: src } })
+      await_f.call { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }
+
+      send_f.call(id: 95, method: "textDocument/semanticTokens/full", params: { textDocument: { uri: uri } })
+      toks = await_f.call { |m| m["id"] == 95 }.dig("result", "data")
+      assert_equal expected, toks, "ENOENT rust-analyzer should fall back to External.rust_tokens"
+    end
+  end
 end

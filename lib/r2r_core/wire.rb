@@ -9,7 +9,7 @@ module R2rCore
   # which leans on wire/runtime.rs (`Wire.runtime`).
   #
   # Types on the wire: string i32 i64 f64 bool string_list i64_list f64_list, each possibly optional (`"optional" => true`,
-  # a `?` suffix on the type or `opt<type>`; all three mean the same). KE2 adds a nested record (`User`), `list(User)` and
+  # a `?` suffix on the type or `opt<type>`; all three mean the same). Also supports nested records (`User`), `list(User)` and
   # `map(V)` (string keys; V a scalar, a list type or a record), for records passed in `records` (name => record hash).
   # Any other type is refused: "not on the wire yet". Nesting deeper than MAX_DEPTH is refused. A record cycle (a record
   # that reaches itself, directly or A > B > A) is allowed only when a field on it declares `max_depth: N` (integer

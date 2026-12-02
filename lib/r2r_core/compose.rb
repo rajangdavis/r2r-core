@@ -8,7 +8,7 @@ module R2rCore
   # The composition file: `compose NAME do ... end` names the parts (dialect files) of one crate and what to build
   # from them. It is read with Prism, never run, and `compose` is the kernel's own root keyword (no dialect owns it).
   #
-  #   compose :raj2 do
+  #   compose "raj-daemon" do
   #     shapes "shapes.rbst"           # the shapes of a types file (one `shapes do shape NAME do ... end end`)
   #     shape :pair do                 # a type the kernel owns, declared here; dialect files never name it
   #       field :a, :i32
@@ -26,10 +26,10 @@ module R2rCore
   #                                    # must match the file's root keyword
   #     part :cli, "tools/cli.rbst", dsl: :cli   # a file anywhere else states where it is
   #     output :binary do
-  #       serve :daemon                # `raj2 serve` runs this part; `serve :daemon, :indexer` names several servers:
-  #                                    # `raj2 serve` then runs them all in one process and `raj2 serve indexer` one
+  #       serve :daemon                # `raj-daemon serve` runs this part; `serve :daemon, :indexer` names several servers:
+  #                                    # `raj-daemon serve` then runs them all in one process and `raj-daemon serve indexer` one
   #       entry :cli                   # the part that takes every other command line (may be left out while only one part
-  #                                    # can); every other command part runs as `raj2 PART ...`
+  #                                    # can); every other command part runs as `raj-daemon PART ...`
   #       connect :cli, to: :daemon, over: :mcp   # read and checked against what the dialects expose (see Exposed);
   #                                               # either side may be a list of parts: `to: [:daemon, :indexer]`;
   #                                               # in a `do` block, `operation :add, takes: :pair` has the kernel

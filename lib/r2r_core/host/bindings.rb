@@ -21,7 +21,7 @@ module Bindings
   # generated server checks against the Rust struct; a plain opaque type has none.
   Opaque = Struct.new(:name, :rust, :wire, :node, :fields, keyword_init: true)
 
-  BindingFile = Struct.new(:name, :module_name, :path, :source, :crates, :path_crates, :fns, :examples, :types, keyword_init: true) do
+  BindingFile = Struct.new(:name, :module_name, :path, :source, :crates, :path_crates, :rust_items, :fns, :examples, :types, keyword_init: true) do
     # heck_snake_case for Heck.snake_case: the Rust function the wrapper becomes.
     # A name ending in ? becomes _p: Html.valid_selector? is html_valid_selector_p.
     def wrapper(fn) = "#{module_name.gsub(/([a-z0-9])([A-Z])/, '\1_\2').downcase}_#{fn.name.sub(/\?\z/, '_p')}"
@@ -44,9 +44,14 @@ module Bindings
 
     path = File.join(root, "#{name}.rb")
     unless File.file?(path) || Lsp::Sources[path]
-      where = File.directory?(root) ? "#{root} has no #{name}.rb" : "there is no bindings/ folder next to the DSL file (expected #{root})"
-      raise CompileError.new(m = "no binding named #{name}: #{where}; use_bindings :#{name} loads bindings/#{name}.rb from the same directory as the file that uses it",
-                             diagnostics: [R2rCore::Diagnostic.new(message: m, code: "E-ENV")])
+      shared = R2rCore.shared_binding_path(name)
+      if shared
+        path = shared
+      else
+        where = File.directory?(root) ? "#{root} has no #{name}.rb" : "there is no bindings/ folder next to the DSL file (expected #{root})"
+        raise CompileError.new(m = "no binding named #{name}: #{where}; use_bindings :#{name} loads bindings/#{name}.rb from the same directory as the file that uses it",
+                               diagnostics: [R2rCore::Diagnostic.new(message: m, code: "E-ENV")])
+      end
     end
 
     Parser.new(name.to_s, path).parse
@@ -79,7 +84,7 @@ module Bindings
       bad(top.first || res.value, "a binding file must define exactly one module and nothing else") unless mods.size == 1 && top.size == 1
       mod = mods.first
       file = BindingFile.new(name: @name, module_name: mod.constant_path.slice, path: @path, source: text,
-                             crates: [], path_crates: [], fns: {}, examples: [], types: {})
+                             crates: [], path_crates: [], rust_items: [], fns: {}, examples: [], types: {})
       @file = file
       state = {}
       (mod.body&.body || []).each { |n| statement(n, file, state) }
@@ -99,7 +104,7 @@ module Bindings
       when Prism::DefNode then define(node, file, state)
       when Prism::ClassNode then opaque(node, file)
       else
-        bad(node, "unsupported #{nodename(node)} in a binding (allowed: extend, crate, sig, rust, no_reference, example, def self.name, class Name < #{R2R_HOST}::Opaque)")
+        bad(node, "unsupported #{nodename(node)} in a binding (allowed: extend, crate, rust_item, sig, rust, no_reference, example, def self.name, class Name < #{R2R_HOST}::Opaque)")
       end
     end
 
@@ -107,7 +112,8 @@ module Bindings
     # DSL can hold a value of it and hand it to the binding's functions; it cannot look inside. A record adds
     # `field :text, String` lines after type_rust: the DSL may then read those fields (docs/specs/typed_record.md).
     def opaque(node, file)
-      bad(node, "a type in a binding is written `class Name < #{R2R_HOST}::Opaque`") unless node.superclass&.slice == "#{R2R_HOST}::Opaque" && node.constant_path.is_a?(Prism::ConstantReadNode)
+      ok_super = ["#{R2R_HOST}::Opaque", "R2rCore::Opaque"].include?(node.superclass&.slice)
+      bad(node, "a type in a binding is written `class Name < #{R2R_HOST}::Opaque`") unless ok_super && node.constant_path.is_a?(Prism::ConstantReadNode)
       name = node.constant_path.name.to_s
       bad(node, "type `#{name}` is declared twice") if file.types.key?(name)
       calls = node.body&.body || []
@@ -152,8 +158,11 @@ module Bindings
       args = (node.arguments&.arguments || []).dup
       case node.name
       when :extend
-        ok = args.size == 1 && ["T::Sig", "#{R2R_HOST}::BindingDsl"].include?(args[0].slice)
+        ok = args.size == 1 && ["T::Sig", "#{R2R_HOST}::BindingDsl", "R2rCore::BindingDsl"].include?(args[0].slice)
         bad(node, "only `extend T::Sig` and `extend #{R2R_HOST}::BindingDsl` are allowed") unless ok
+      when :rust_item
+        bad(node, "rust_item takes one Rust item string") unless args.size == 1
+        file.rust_items << str(args[0])
       when :crate
         kw = args.last.is_a?(Prism::KeywordHashNode) ? args.pop : nil
         if kw

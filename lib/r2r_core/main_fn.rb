@@ -16,7 +16,7 @@ module R2rCore
       end
     end
 
-    # The lines of `main` for these entries. One entry for now; a crate composing several parts is not built yet.
+    # The lines of `main` for a single entry (multi-part binaries use `binary_lines` below).
     def self.lines(entries)
       raise Error.new("no entry to call from main", code: "E-MAIN-NO-ENTRY") if entries.empty?
       raise Error.new("main calling #{entries.size} entries is not built yet", code: "E-MAIN-MANY-ENTRIES") if entries.size > 1

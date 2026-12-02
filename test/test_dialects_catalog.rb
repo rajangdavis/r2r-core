@@ -30,6 +30,10 @@ class TestDialectsCatalog < Minitest::Test
     assert_equal "clap_dsl", C.for_domain(:cli).gem
     assert_equal "rmcp_dsl", C.for_name("mcp").gem
     assert_equal "gpui_dsl", C.for_name("gpui_dsl").gem
+    assert_equal "jiff_dsl", C.for_root(:temporal).gem
+    assert_equal "jiff_dsl", C.for_domain(:temporal).gem
+    assert_equal "jiff_dsl", C.for_name("jiff_dsl").gem
+    assert_equal "jiff_dsl", C.for_name("temporal").gem
     assert_nil C.for_root(:unknown_kw)
   end
 
@@ -77,6 +81,27 @@ class TestDialectsCatalog < Minitest::Test
       assert_equal %w[clap_dsl gpui_dsl rmcp_dsl], gems
       assert_equal ["cli.rbst", "compose.rbst"], found[C.for_name("clap_dsl")][:files]
       refute found[C.for_name("clap_dsl")][:loaded]
+    end
+  end
+
+  def test_jiff_dsl_missing_dialect_and_scan_project
+    miss = D.missing_dialect("temporal \"sched\" do\nend\n")
+    assert_equal({ gem: "jiff_dsl", domain: :temporal, root: :temporal }, miss)
+    assert_includes D.no_dsl("temporal \"sched\" do\nend\n"), "r2r install jiff_dsl"
+
+    frag_miss = D.missing_dialect("fragment dsl: :temporal do\nend\n")
+    assert_equal({ gem: "jiff_dsl", domain: :temporal, root: :fragment }, frag_miss)
+
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "parts"))
+      File.write(File.join(dir, "sched.rbst"), "temporal \"sched\" do\nend\n")
+      File.write(File.join(dir, "parts/cal.rbst"), "fragment dsl: :temporal do\nend\n")
+
+      found = C.scan_project(dir)
+      entry = C.for_name("jiff_dsl")
+      assert_equal ["jiff_dsl"], found.keys.map(&:gem)
+      assert_equal ["parts/cal.rbst", "sched.rbst"], found[entry][:files]
+      refute found[entry][:loaded]
     end
   end
 end

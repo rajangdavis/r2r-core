@@ -17,6 +17,24 @@ module R2rCore
   VERSION = "0.1.0"
 
   HOST_DIR = File.join(__dir__, "r2r_core", "host").freeze
+  SHARED_BINDINGS_DIR = File.join(__dir__, "r2r_core", "bindings").freeze
+  VETTED_BINDING_CRATES = { "jiff" => "0.2" }.freeze
+
+  def self.shared_binding_path(name, ui: false)
+    if ui
+      ui_path = File.join(SHARED_BINDINGS_DIR, "#{name}_ui.rb")
+      return ui_path if File.file?(ui_path)
+    end
+    path = File.join(SHARED_BINDINGS_DIR, "#{name}.rb")
+    File.file?(path) ? path : nil
+  end
+
+  def self.vetted_binding_crate?(name, version = nil)
+    key = name.to_s
+    return false unless VETTED_BINDING_CRATES.key?(key)
+
+    version.nil? || VETTED_BINDING_CRATES[key] == version.to_s
+  end
 
   def self.install(host, name, **params)
     path = File.join(HOST_DIR, "#{name}.rb")

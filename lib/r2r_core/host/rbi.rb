@@ -21,6 +21,15 @@ module Rbi
 
   # IR type -> Sorbet type text.
   def self.ruby_type(ir_type)
+    if (name = R2rCore::CompositeTypes::Opaque.name_of(ir_type))
+      return name
+    end
+    if (elem = R2rCore::CompositeTypes::Opaque.list_element(ir_type))
+      return "T::Array[#{elem}]"
+    end
+    if ir_type.to_s.start_with?("opt<") && ir_type.to_s.end_with?(">")
+      return "T.nilable(#{ruby_type(ir_type.to_s[4..-2])})"
+    end
     return RUBY_TYPES.fetch(ir_type) unless NILABLE.key?(ir_type)
 
     "T.nilable(#{RUBY_TYPES.fetch(NILABLE.fetch(ir_type))})"
@@ -88,7 +97,9 @@ module Rbi
       lines << "end" << ""
     end
     # A binding record's fields, as readers, so Sorbet types `row.text` in a body as the compiler does.
+    record_names = {}
     collect_records(files).each do |r|
+      record_names[r["name"]] = true
       lines << "class #{r['name']}"
       r["fields"].each_with_index do |(name, type, _line), i|
         lines << "" if i.positive?
@@ -97,11 +108,22 @@ module Rbi
       end
       lines << "end" << ""
     end
+    # Plain opaque types (no fields): emit class declarations so Sorbet resolves them (e.g. Jiff::Timestamp).
+    collect_opaques(files).each do |o|
+      next if record_names[o["name"]]
+
+      lines << "class #{o['name']}; end" << ""
+    end
     lines.join("\n")
   end
 
   # The records (binding types with `field` lines) the files load, once each.
   def self.collect_records(files)
     files.flat_map { |file| R2R_HOST.read(file)["opaque_types"].to_a.select { |t| t["fields"] } }.uniq { |t| t["name"] }
+  end
+
+  # All opaque types the files load, once each.
+  def self.collect_opaques(files)
+    files.flat_map { |file| R2R_HOST.read(file)["opaque_types"].to_a }.uniq { |t| t["name"] }
   end
 end

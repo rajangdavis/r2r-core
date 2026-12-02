@@ -35,7 +35,9 @@ module R2rCore
 
   module BindingDsl
     def crate(_name, _version = nil, path: nil) = nil
+    def rust_item(_code) = nil
     def rust(_template, async: false) = nil
+    def rust_file(_path, as:) = nil
     def no_reference(_reason) = nil
     def example(_method, *_args, expect:) = nil
   end
